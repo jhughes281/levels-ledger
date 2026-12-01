@@ -206,6 +206,10 @@ h1 .amp{color:var(--accent);font-weight:600}
 .confirm{display:grid;gap:6px;padding-top:10px;border-top:1px dashed var(--line)}
 .confirm h4{margin:0;font:600 var(--s2)/1.3 var(--body)}
 .confirm .ev{font-size:11px;color:var(--muted)}
+.decision{font-size:var(--s2);padding:8px 10px;border-radius:4px;background:var(--up-soft);border-left:3px solid var(--up)}
+.decision.skip{background:var(--down-soft);border-left-color:var(--down)}
+.checks .req{color:var(--ink);font-weight:600}
+.checks .opt{color:var(--muted);font-weight:500}
 .checks .manual > span{color:var(--sup)}
 .confirm li > div{min-width:0}
 .checks{list-style:none;margin:0;padding:0;display:grid;gap:3px;font-size:var(--s1)}
@@ -392,7 +396,7 @@ td:first-child{font-family:var(--display);font-weight:700;font-size:var(--s3);le
 "use strict";
 const $ = s => document.querySelector(s);
 const TICKERS = ["QQQ","SPY","GLD"];
-const SCRIPT_VERSION = "2026-11-18";
+const SCRIPT_VERSION = "2026-12-01";
 const GRADES = ["D","D","C","B","A","A+"];
 const gcls = g => "g-" + String(g).replace("+","plus"); // the fetch_market.py version this page expects
 const state = { market:null, sel:"QQQ", volOverride:{}, ledger:{deposits:[],trades:[]}, ledgerRef:null, depType:"deposit", optType:"C", editId:null, pnlDays:28 };
@@ -441,47 +445,39 @@ function bs(S,K,T,v,type,r=0.04){
 function realizedVol(c){ const cl=c.map(x=>x[4]); const r=[]; for(let i=cl.length-20;i<cl.length;i++) if(i>0) r.push(Math.log(cl[i]/cl[i-1]));
   const m=r.reduce((a,b)=>a+b,0)/r.length; const v=r.reduce((a,b)=>a+(b-m)**2,0)/(r.length-1); return Math.sqrt(v*252); }
 
-/* Wilder's ADX(14) on daily candles, same as fetch_market.py */
-function adx14(c, n=14){
-  if (c.length < 2*n+2) return null;
-  const tr=[], pdm=[], mdm=[];
-  for (let i=1;i<c.length;i++){ const [,,h,l,cl]=c[i], [,,h0,l0,c0]=c[i-1], up=h-h0, dn=l0-l;
-    tr.push(Math.max(h-l,Math.abs(h-c0),Math.abs(l-c0))); pdm.push(up>dn&&up>0?up:0); mdm.push(dn>up&&dn>0?dn:0); }
-  let atr=tr.slice(0,n).reduce((a,b)=>a+b,0), ap=pdm.slice(0,n).reduce((a,b)=>a+b,0), am=mdm.slice(0,n).reduce((a,b)=>a+b,0); const dx=[];
-  for (let i=n;i<=tr.length;i++){ if(i>n){ atr=atr-atr/n+tr[i-1]; ap=ap-ap/n+pdm[i-1]; am=am-am/n+mdm[i-1]; }
-    const pdi=atr?100*ap/atr:0, mdi=atr?100*am/atr:0; dx.push(pdi+mdi?100*Math.abs(pdi-mdi)/(pdi+mdi):0); }
-  let a=dx.slice(0,n).reduce((x,y)=>x+y,0)/n; for (const x of dx.slice(n)) a=(a*(n-1)+x)/n; return a;
-}
-
-/* Confirm before entry: volume, VWAP, RSI, 20/50 EMA on the 5-minute chart, plus daily ADX. ADX is computed here;
-   the rest need intraday data, so they're a checklist for the chart at the trigger, with the backtest's verdict on each. */
-function confirmBlock(a, call){
-  const C = state.market.backtest && state.market.backtest.confirmations;
+/* Core guidance (Dec 2026 backtest): skip grade D; enter only when the 5-min EMA and RSI agree with the trade.
+   Volume and VWAP are shown as optional because they haven't improved results. ADX was dropped: it made results worse. */
+function confirmBlock(a, call, maxScore){
+  const bt = state.market.backtest, C = bt && bt.confirmations;
   const ev = name => { if (!C || !C.each[name]) return "";
     const w=C.each[name].with, o=C.each[name].without;
     if (!w.all.trades || !o.all.trades) return "";
     const better = w.all.avg > o.all.avg && (w.later.avg??-1e9) > (o.later.avg??-1e9);
     return `<div class="ev">Backtest avg ${smoney(w.all.avg)} when it agreed vs ${smoney(o.all.avg)} when not (later: ${smoney(w.later.avg??0)} vs ${smoney(o.later.avg??0)}) · <b>${better?"helps":"hasn't helped yet"}</b></div>`; };
+  const core = bt && bt.variants && bt.variants.find(v=>v.key==="core");
+  const coreEv = core && core.all.trades ? ` Backtest of this rule: ${core.all.trades} trades, ${Math.round(core.all.winRate*100)}% won, avg ${smoney(core.all.avg)} (later sessions ${smoney(core.later.avg??0)}).` : "";
   const up = call;
+  const decision = maxScore<=1
+    ? `<div class="decision skip"><b>Skip:</b> this can only grade D, and D setups have lost about $100 a trade in the backtest.</div>`
+    : `<div class="decision"><b>Rule:</b> enter only if the 5-min EMA <i>and</i> RSI both agree at the trigger. If either disagrees, skip it.${coreEv}</div>`;
   const items = [
-    {k:"volume", ok:null, txt:`Volume: the trigger candle is at least 1.5× normal volume for that time of day`},
-    {k:"vwap", ok:null, txt:`VWAP: price ${up?"above":"below"} the session VWAP`},
-    {k:"rsi", ok:null, txt:`RSI: 5-min RSI(14) ${up?"above":"below"} 50`},
-    {k:"ema", ok:null, txt:`EMA: 5-min 20 EMA ${up?"above":"below"} the 50 EMA, and price ${up?"above":"below"} the 20 EMA`},
-    {k:"adx", ok: a.adx==null?null:a.adx>=25, txt: a.adx==null ? "ADX: not enough history" : `ADX: daily ADX(14) is ${a.adx.toFixed(1)} (25+ = trending, under 20 = weak)`},
+    {k:"ema", req:true, txt:`EMA: 5-min 20 EMA ${up?"above":"below"} the 50 EMA, and price ${up?"above":"below"} the 20 EMA`},
+    {k:"rsi", req:true, txt:`RSI: 5-min RSI(14) ${up?"above":"below"} 50`},
+    {k:"vwap", req:false, txt:`VWAP: price ${up?"above":"below"} the session VWAP`},
+    {k:"volume", req:false, txt:`Volume: the trigger candle is at least 1.5× normal volume for that time of day`},
   ];
-  return `<div class="confirm"><h4>Confirm before entry <span class="small muted" style="font-weight:400">· check on the 5-min chart at the trigger</span></h4>
-    <ul class="checks">${items.map(i=>`<li class="${i.ok===null?"manual":i.ok?"ok":"no"}"><span aria-hidden="true">${i.ok===null?"☐":i.ok?"✓":"✕"}</span><div>${i.txt}${ev(i.k)}</div></li>`).join("")}</ul></div>`;
+  return `<div class="confirm"><h4>Confirm before entry <span class="small muted" style="font-weight:400">· on the 5-min chart at the trigger</span></h4>${decision}
+    <ul class="checks">${items.map(i=>`<li class="manual"><span aria-hidden="true">☐</span><div><b class="${i.req?"req":"opt"}">${i.req?"Required":"Optional"}</b> ${i.txt}${ev(i.k)}</div></li>`).join("")}</ul></div>`;
 }
 
 function confirmTable(bt){
   const C = bt.confirmations; if (!C) return "";
   const m = v => v==null ? "—" : smoney(v), p = v => v==null ? "—" : Math.round(v*100)+"%";
-  const label = {volume:"Volume ≥ 1.5× normal", vwap:"Price on the trade's side of VWAP", rsi:"5-min RSI on the trade's side of 50", ema:"20 EMA beyond 50 EMA, price beyond 20 EMA", adx:"Daily ADX ≥ 25"};
+  const label = {volume:"Volume ≥ 1.5× normal", vwap:"Price on the trade's side of VWAP", rsi:"5-min RSI on the trade's side of 50", ema:"20 EMA beyond 50 EMA, price beyond 20 EMA", adx:"Daily ADX ≥ 25 (dropped)"};
   const rows = C.names.map(n=>{ const w=C.each[n].with, o=C.each[n].without;
     return `<tr><td>${label[n]||n}</td><td>${w.all.trades}</td><td>${p(w.all.winRate)}</td><td class="${cls(w.earlier.avg)}">${m(w.earlier.avg)}</td><td class="${cls(w.later.avg)}">${m(w.later.avg)}</td>
       <td>${o.all.trades}</td><td class="${cls(o.earlier.avg)}">${m(o.earlier.avg)}</td><td class="${cls(o.later.avg)}">${m(o.later.avg)}</td></tr>`; }).join("");
-  const cnt = Object.entries(C.byCount).map(([k,x])=>`<tr><td>${k} of 5 agreed</td><td>${x.all.trades}</td><td>${p(x.all.winRate)}</td><td class="${cls(x.earlier.avg)}">${m(x.earlier.avg)}</td><td class="${cls(x.later.avg)}">${m(x.later.avg)}</td><td colspan="3"></td></tr>`).join("");
+  const cnt = Object.entries(C.byCount).map(([k,x])=>`<tr><td>${k} of ${C.names.length} agreed</td><td>${x.all.trades}</td><td>${p(x.all.winRate)}</td><td class="${cls(x.earlier.avg)}">${m(x.earlier.avg)}</td><td class="${cls(x.later.avg)}">${m(x.later.avg)}</td><td colspan="3"></td></tr>`).join("");
   return `<div class="panel-head" style="margin:22px 0 6px"><h3>Confirmation indicators</h3><span class="small muted">Measured at each entry, current rules</span></div>
     <div class="tablewrap"><table class="bt-cmp"><thead>
       <tr><th rowspan="2">Indicator</th><th colspan="4" class="grp">When it agreed with the trade</th><th colspan="3" class="grp">When it didn't</th></tr>
@@ -501,11 +497,10 @@ function analyse(sym){
   const em = C*vol*Math.sqrt(1/252);
   const sma20 = base.slice(-20).reduce((a,x)=>a+x[4],0)/20;
   const C5 = base.length>5 ? base[base.length-6][4] : C;
-  const adx = adx14(base);
   const open = t.lastIsPartial ? c[c.length-1][1] : null; // the session's open, once the session has started
   const prev = base.length>1 ? base[base.length-2][4] : C;
   const session = t.lastIsPartial ? c[c.length-1][0] : nextWeekday(d);
-  return { sym, from:d, session, H,L,C,P,R1,S1,R2,S2, em, emHi:C+em, emLo:C-em, vol, rv, sma20, C5, open, adx, prev, last:t.last, partial:t.lastIsPartial, candles:c };
+  return { sym, from:d, session, H,L,C,P,R1,S1,R2,S2, em, emHi:C+em, emLo:C-em, vol, rv, sma20, C5, open, prev, last:t.last, partial:t.lastIsPartial, candles:c };
 }
 
 /* ---------- levels view ---------- */
@@ -678,7 +673,7 @@ function renderTickets(){
         <span class="small num muted">reward : risk <b>${rr.toFixed(1)} : 1</b></span></div>
       ${rec}
       <ul class="checks">${checks.map(c=>`<li class="${c.ok===null?"wait":c.ok?"ok":"no"}"><span aria-hidden="true">${c.ok===null?"…":c.ok?"✓":"✕"}</span>${c.txt}</li>`).join("")}</ul>
-      ${confirmBlock(a, call)}
+      ${confirmBlock(a, call, maxScore)}
       <div class="spread">Defined-risk version: buy ${K}${s.type} / sell ${K2}${s.type} spread · about $${Math.round(spr*100)} to make up to $500</div>
     </article>`;
   }).join("");

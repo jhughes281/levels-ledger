@@ -15,10 +15,10 @@ from zoneinfo import ZoneInfo
 TICKERS = ["QQQ", "SPY", "GLD"]  # shown on the dashboard
 # Research tickers are simulated and graded every run but not shown as cards, so the grade gets tested on more
 # trades. Promote one to TICKERS once its record holds up. A ticker that fails to download is skipped.
-RESEARCH = ["IWM", "TLT", "XLF"]
+RESEARCH = ["IWM", "SMH", "XLE"]  # TLT and XLF dropped Dec 2026: options too cheap for the moves to beat the spread
 KEEP = 90
 # Bump when the simulation rules change. The page warns when the data was written by an older copy.
-SCRIPT_VERSION = "2026-11-18"
+SCRIPT_VERSION = "2026-12-01"
 ET = ZoneInfo("America/New_York")
 R = 0.04
 
@@ -71,10 +71,12 @@ def fetch_5m(sym):
     return add_indicators(days)
 
 
-# ---- confirmation indicators on the 5-minute bars (volume, VWAP, RSI, 20/50 EMA) and daily ADX ----
-CONFIRMS = ["volume", "vwap", "rsi", "ema", "adx"]
+# ---- confirmation indicators on the 5-minute bars (volume, VWAP, RSI, 20/50 EMA) ----
+# ADX was dropped Dec 2026: "ADX >= 25" trades did worse than the rest in the backtest.
+CONFIRMS = ["volume", "vwap", "rsi", "ema"]
+# EMA and RSI agreeing with the trade is required by the "core" guidance; volume and VWAP are shown but optional.
+REQUIRED = ("ema", "rsi")
 REL_VOL = 1.5   # entry bar volume vs. the same 5-minute slot's average over the prior 10 sessions
-ADX_MIN = 25    # daily ADX(14) at or above this = trending
 
 
 def add_indicators(days):
@@ -112,35 +114,14 @@ def add_indicators(days):
     return out
 
 
-def adx(prior, n=14):
-    """Wilder's ADX(14) on daily candles [date, o, h, l, c]."""
-    if len(prior) < 2 * n + 2:
-        return None
-    tr, pdm, mdm = [], [], []
-    for (_, _, h0, l0, c0), (_, _, h, l, c) in zip(prior[:-1], prior[1:]):
-        up, dn = h - h0, l0 - l
-        tr.append(max(h - l, abs(h - c0), abs(l - c0))); pdm.append(up if up > dn and up > 0 else 0); mdm.append(dn if dn > up and dn > 0 else 0)
-    atr, ap, am = sum(tr[:n]), sum(pdm[:n]), sum(mdm[:n]); dx = []
-    for i in range(n, len(tr) + 1):
-        if i > n:
-            atr = atr - atr / n + tr[i - 1]; ap = ap - ap / n + pdm[i - 1]; am = am - am / n + mdm[i - 1]
-        pdi, mdi = 100 * ap / atr if atr else 0, 100 * am / atr if atr else 0
-        dx.append(100 * abs(pdi - mdi) / (pdi + mdi) if pdi + mdi else 0)
-    a = sum(dx[:n]) / n
-    for x in dx[n:]:
-        a = (a * (n - 1) + x) / n
-    return a
-
-
 def confirmations(lv, call, px, ind):
-    """The five confirmation checks at entry (True/False)."""
+    """The confirmation checks at entry (True/False)."""
     sg = 1 if call else -1
     return {
         "volume": ind["rv"] is not None and ind["rv"] >= REL_VOL,
         "vwap": ind["vwap"] is not None and (px - ind["vwap"]) * sg > 0,
         "rsi": ind["rsi"] is not None and (ind["rsi"] - 50) * sg > 0,
         "ema": (ind["e20"] - ind["e50"]) * sg > 0 and (px - ind["e20"]) * sg > 0,
-        "adx": lv["adx"] is not None and lv["adx"] >= ADX_MIN,
     }
 
 
@@ -161,7 +142,7 @@ def _bs(S, K, T, v, typ):
 
 # Trading costs per contract, applied to every simulated trade: half the bid/ask spread on the way in
 # and on the way out (wider for GLD, whose options trade thinner), plus a commission on each side.
-HALF_SPREAD = {"QQQ": 0.03, "SPY": 0.02, "GLD": 0.05, "IWM": 0.03, "TLT": 0.03, "XLF": 0.02}  # $ per share, estimates
+HALF_SPREAD = {"QQQ": 0.03, "SPY": 0.02, "GLD": 0.05, "IWM": 0.03, "SMH": 0.05, "XLE": 0.03}  # $ per share, estimates
 FEE = 0.65  # $ per contract per side
 
 
@@ -172,7 +153,8 @@ def _T(t_end, dte):
 
 BASE = {"dte": 0, "tgt": 1.0, "stop": 0.25, "entry": (9, 45), "timeStop": None, "minTgt": 0.15, "skipNear": None,
         "anchor": "entry", "skipPast": False, "trend": False, "skipSetups": (), "minScore": 0, "minConfirm": 0,
-        "skipOpenPivot": False, "noEntry": None}
+        "skipOpenPivot": False, "noEntry": None, "core": False}
+# core: the page's main guidance - skip grade D, and only enter when the 5-min EMA and RSI both agree
 # skipSetups: (ticker or "*", setup name) pairs that are not traded
 # skipOpenPivot: a pivot setup whose trigger is the opening bar (closes 8:45 CT) is not traded
 # noEntry: (from, to) ET bar-close times; a setup whose trigger falls inside the window is not traded
@@ -192,8 +174,10 @@ VARIANTS = [
     ("gradeA", "Only grade A or A+ (4–5 of the 5 checks)", {"minScore": 4}),
     ("gradeAp", "Only grade A+ (all 5 checks)", {"minScore": 5}),
     ("gradeA1", "Grade A or A+ with next-day expiry", {"minScore": 4, "dte": 1}),
-    ("conf3", "At least 3 of the 5 confirmations (volume, VWAP, RSI, EMA, ADX) at entry", {"minConfirm": 3}),
-    ("conf4", "At least 4 of the 5 confirmations at entry", {"minConfirm": 4}),
+    ("core", "Core guidance: skip grade D, enter only when 5-min EMA and RSI agree", {"core": True}),
+    ("core1", "Core guidance with next-day expiry", {"core": True, "dte": 1}),
+    ("conf3", "At least 3 of the 4 confirmations (volume, VWAP, RSI, EMA) at entry", {"minConfirm": 3}),
+    ("conf4", "All 4 confirmations at entry", {"minConfirm": 4}),
     ("gradeAconf3", "Grade A or A+ and at least 3 confirmations", {"minScore": 4, "minConfirm": 3}),
     ("dte1", "Next-day expiry instead of same day", {"dte": 1}),
     ("dte2", "2-day expiry instead of same day", {"dte": 2}),
@@ -219,7 +203,7 @@ def levels(prior):
     vol = math.sqrt(sum((x - m) ** 2 for x in rets) / (len(rets) - 1) * 252)
     em = C * vol * math.sqrt(1 / 252)
     return dict(H=H, L=L, C=C, P=P, R1=2 * P - L, S1=2 * P - H, R2=P + (H - L), S2=P - (H - L), vol=vol, em=em,
-                sma20=sum(cl[-20:]) / 20, C5=cl[-6], adx=adx(prior))
+                sma20=sum(cl[-20:]) / 20, C5=cl[-6])
 
 
 # Grade = how many of five checks a setup meets. Each check improved results in both the earlier and later
@@ -288,7 +272,8 @@ def simulate(sym, lv, bars, rules):
             score = sum(bool(v) for v in checks(lv, tag, call, open_px=bars[0][1], entry_px=px0).values())
             cf = confirmations(lv, call, px0, bars[i0][6])
             row.update(grade=GRADES[score], score=score, conf=sum(1 << k for k, name in enumerate(CONFIRMS) if cf[name]))
-            if score < rules["minScore"] or sum(cf.values()) < rules["minConfirm"]:
+            if score < rules["minScore"] or sum(cf.values()) < rules["minConfirm"] or \
+                    (rules["core"] and (score <= 1 or not all(cf[k] for k in REQUIRED))):
                 row["result"] = "skipped"; rows.append(row); continue
             hm = (t0.hour, t0.minute)
             if (rules["skipOpenPivot"] and tag.startswith("Pivot") and hm == (9, 45)) or \
@@ -388,8 +373,8 @@ def confirm_stats(rows, split):
     each = {name: {"with": half([r for r in t if r["conf"] >> k & 1]), "without": half([r for r in t if not r["conf"] >> k & 1])}
             for k, name in enumerate(CONFIRMS)}
     count = lambda r: bin(r["conf"]).count("1")
-    return {"names": CONFIRMS, "rules": {"relVol": REL_VOL, "adxMin": ADX_MIN}, "each": each,
-            "byCount": {n: half([r for r in t if count(r) == n]) for n in range(6) if any(count(r) == n for r in t)}}
+    return {"names": CONFIRMS, "required": list(REQUIRED), "rules": {"relVol": REL_VOL}, "each": each,
+            "byCount": {n: half([r for r in t if count(r) == n]) for n in range(len(CONFIRMS) + 1) if any(count(r) == n for r in t)}}
 
 
 def research(daily, bars5, split, last_day):
